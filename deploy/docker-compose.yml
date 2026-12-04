@@ -6,6 +6,8 @@ services:
     restart: unless-stopped
     environment:
       FRONTEND_ORIGIN: https://financialize.dudxs.dev
+      # "true" deixa qualquer pessoa criar conta. Depois de criar as contas que precisa, troque para "false".
+      PERMITIR_CADASTRO: "true"
     volumes:
       - ./data:/data        # o financialize.db fica aqui, fora do contêiner
     networks: [web]

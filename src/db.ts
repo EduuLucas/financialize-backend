@@ -2,19 +2,43 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
-const ESQUEMA = `
-CREATE TABLE IF NOT EXISTS listas (
+const TABELA_COMPETENCIAS = (nome: string) => `
+CREATE TABLE ${nome} (
   id INTEGER PRIMARY KEY,
+  usuario_id INTEGER REFERENCES usuarios(id) ON DELETE CASCADE,
+  mes TEXT NOT NULL CHECK (mes GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]'),
+  UNIQUE (usuario_id, mes)
+);`;
+
+// Versão 1: contas de usuário. Cada lista e cada mês pertence a um usuário; faturas, lançamentos e
+// receitas herdam o dono por eles. (usuario_id só fica vazio em bancos antigos, até o 1º usuário ser criado.)
+const USUARIOS_E_SESSOES = `
+CREATE TABLE usuarios (
+  id INTEGER PRIMARY KEY,
+  nome TEXT NOT NULL,
+  email TEXT NOT NULL UNIQUE,
+  senha_hash TEXT NOT NULL,
+  criado_em TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE sessoes (
+  token_hash TEXT PRIMARY KEY,
+  usuario_id INTEGER NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+  expira_em TEXT NOT NULL
+);
+`;
+
+const TABELAS_DE_DADOS = `
+CREATE TABLE listas (
+  id INTEGER PRIMARY KEY,
+  usuario_id INTEGER REFERENCES usuarios(id) ON DELETE CASCADE,
   nome TEXT NOT NULL,
   tipo TEXT NOT NULL CHECK (tipo IN ('fixas', 'cartao'))
 );
 
-CREATE TABLE IF NOT EXISTS competencias (
-  id INTEGER PRIMARY KEY,
-  mes TEXT NOT NULL UNIQUE CHECK (mes GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]')
-);
+${TABELA_COMPETENCIAS('competencias')}
 
-CREATE TABLE IF NOT EXISTS faturas (
+CREATE TABLE faturas (
   id INTEGER PRIMARY KEY,
   lista_id INTEGER NOT NULL REFERENCES listas(id) ON DELETE CASCADE,
   competencia_id INTEGER NOT NULL REFERENCES competencias(id) ON DELETE CASCADE,
@@ -22,7 +46,7 @@ CREATE TABLE IF NOT EXISTS faturas (
   UNIQUE (lista_id, competencia_id)
 );
 
-CREATE TABLE IF NOT EXISTS lancamentos (
+CREATE TABLE lancamentos (
   id INTEGER PRIMARY KEY,
   fatura_id INTEGER NOT NULL REFERENCES faturas(id) ON DELETE CASCADE,
   descricao TEXT NOT NULL,
@@ -37,7 +61,7 @@ CREATE TABLE IF NOT EXISTS lancamentos (
   )
 );
 
-CREATE TABLE IF NOT EXISTS receitas (
+CREATE TABLE receitas (
   id INTEGER PRIMARY KEY,
   competencia_id INTEGER NOT NULL REFERENCES competencias(id) ON DELETE CASCADE,
   descricao TEXT NOT NULL,
@@ -47,16 +71,46 @@ CREATE TABLE IF NOT EXISTS receitas (
 );
 `;
 
+function versaoDoEsquema(db: DatabaseSync): number {
+  return Number((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
+}
+
+/** Leva o banco até a versão atual, sem perder dados (banco novo, ou antigo de antes dos usuários). */
+function migrar(db: DatabaseSync) {
+  if (versaoDoEsquema(db) >= 1) return;
+  const antigo = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'listas'").get() !== undefined;
+
+  // Trocar a restrição UNIQUE de competencias exige recriar a tabela, e isso só é seguro com as chaves
+  // estrangeiras desligadas (senão o DROP apagaria, em cascata, tudo que depende dela).
+  db.exec('PRAGMA foreign_keys = OFF;');
+  db.exec('BEGIN');
+  try {
+    db.exec(USUARIOS_E_SESSOES);
+    if (!antigo) {
+      db.exec(TABELAS_DE_DADOS);
+    } else {
+      db.exec('ALTER TABLE listas ADD COLUMN usuario_id INTEGER REFERENCES usuarios(id) ON DELETE CASCADE');
+      db.exec(TABELA_COMPETENCIAS('competencias_nova'));
+      db.exec('INSERT INTO competencias_nova (id, mes) SELECT id, mes FROM competencias');
+      db.exec('DROP TABLE competencias');
+      db.exec('ALTER TABLE competencias_nova RENAME TO competencias');
+    }
+    if (db.prepare('PRAGMA foreign_key_check').all().length > 0) throw new Error('Migração deixou referências inválidas.');
+    db.exec('PRAGMA user_version = 1');
+    db.exec('COMMIT');
+  } catch (erro) {
+    db.exec('ROLLBACK');
+    throw erro;
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON;');
+  }
+}
+
 /** Abre (ou cria) o banco. Use ':memory:' nos testes. */
 export function abrirBanco(caminho: string): DatabaseSync {
   if (caminho !== ':memory:') mkdirSync(dirname(caminho), { recursive: true });
   const db = new DatabaseSync(caminho);
   db.exec('PRAGMA foreign_keys = ON;');
-  db.exec(ESQUEMA);
-  // A planilha sempre tem a lista de contas fixas ("Mensais"); ela já nasce criada, vazia.
-  const { total } = db.prepare('SELECT COUNT(*) AS total FROM listas').get() as { total: number };
-  if (total === 0) {
-    db.prepare("INSERT INTO listas (nome, tipo) VALUES ('Contas fixas', 'fixas')").run();
-  }
+  migrar(db);
   return db;
 }

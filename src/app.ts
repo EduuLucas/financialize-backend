@@ -2,6 +2,18 @@ import Fastify from 'fastify';
 import cors from '@fastify/cors';
 import type { DatabaseSync } from 'node:sqlite';
 import { criarRepositorio } from './repositorio.ts';
+import type { Repositorio } from './repositorio.ts';
+import {
+  autenticar,
+  criarLimitador,
+  criarSessao,
+  criarUsuario,
+  EmailJaCadastrado,
+  encerrarSessao,
+  normalizarEmail,
+  usuarioDoToken,
+} from './auth.ts';
+import type { Usuario } from './auth.ts';
 import { proximoMes } from './domain/virada.ts';
 
 const id = { type: 'object', required: ['id'], properties: { id: { type: 'integer', minimum: 1 } } } as const;
@@ -29,6 +41,17 @@ const camposReceita = {
 
 type Params = { id: number };
 
+declare module 'fastify' {
+  interface FastifyRequest {
+    usuario: Usuario;
+    repo: Repositorio;
+  }
+}
+
+const ROTAS_PUBLICAS = new Set(['/login', '/cadastro', '/saude']);
+const senha = { type: 'string', minLength: 8, maxLength: 200 } as const;
+const email = { type: 'string', format: 'email', maxLength: 200 } as const;
+
 /** Recorrente: as duas nulas. Parcelado: 1 <= atual <= total. */
 function parcelasValidas(atual: number | null, total: number | null): boolean {
   if (atual === null || total === null) return atual === null && total === null;
@@ -37,9 +60,14 @@ function parcelasValidas(atual: number | null, total: number | null): boolean {
 
 const ERRO_PARCELAS = 'Informe parcela atual e total juntos (1 ≤ atual ≤ total), ou nenhum dos dois para gasto recorrente.';
 
-export function construirApp(db: DatabaseSync, opcoes: { origemFrontend?: string | string[] } = {}) {
+export function construirApp(
+  db: DatabaseSync,
+  opcoes: { origemFrontend?: string | string[]; permitirCadastro?: boolean } = {},
+) {
   const app = Fastify({ logger: false });
-  const repo = criarRepositorio(db);
+  const limiteDeLogin = criarLimitador();
+  app.decorateRequest('usuario');
+  app.decorateRequest('repo');
 
   app.register(cors, {
     origin: opcoes.origemFrontend ?? ['http://localhost:5173', 'http://127.0.0.1:5173'],
@@ -49,8 +77,82 @@ export function construirApp(db: DatabaseSync, opcoes: { origemFrontend?: string
   const naoEncontrado = (reply: { code: (c: number) => { send: (b: unknown) => unknown } }, oque: string) =>
     reply.code(404).send({ erro: `${oque} não encontrado(a).` });
 
+  // ---------- autenticação ----------
+  // Tudo, menos login, cadastro e /saude, exige "Authorization: Bearer <token>".
+  const tokenDe = (autorizacao: string | undefined) => /^Bearer (\S+)$/.exec(autorizacao ?? '')?.[1];
+
+  app.addHook('onRequest', async (req, reply) => {
+    if (req.method === 'OPTIONS' || ROTAS_PUBLICAS.has(req.url.split('?')[0])) return;
+    const token = tokenDe(req.headers.authorization);
+    const usuario = token ? usuarioDoToken(db, token) : undefined;
+    if (!usuario) return reply.code(401).send({ erro: 'Faça login para continuar.' });
+    req.usuario = usuario;
+    req.repo = criarRepositorio(db, usuario.id);
+  });
+
+  app.get('/saude', async () => ({ ok: true }));
+
+  app.post<{ Body: { nome: string; email: string; senha: string } }>(
+    '/cadastro',
+    {
+      schema: {
+        body: {
+          type: 'object',
+          required: ['nome', 'email', 'senha'],
+          additionalProperties: false,
+          properties: { nome: texto, email, senha },
+        },
+      },
+    },
+    async (req, reply) => {
+      if (!opcoes.permitirCadastro) return reply.code(403).send({ erro: 'O cadastro de novos usuários está desativado.' });
+      try {
+        const usuario = await criarUsuario(db, req.body);
+        return reply.code(201).send({ token: criarSessao(db, usuario.id), usuario });
+      } catch (erro) {
+        if (erro instanceof EmailJaCadastrado) return reply.code(409).send({ erro: 'Este e-mail já está cadastrado.' });
+        throw erro;
+      }
+    },
+  );
+
+  app.post<{ Body: { email: string; senha: string } }>(
+    '/login',
+    {
+      schema: {
+        body: {
+          type: 'object',
+          required: ['email', 'senha'],
+          additionalProperties: false,
+          properties: { email: { type: 'string', maxLength: 200 }, senha: { type: 'string', maxLength: 200 } },
+        },
+      },
+    },
+    async (req, reply) => {
+      const chave = normalizarEmail(req.body.email);
+      if (limiteDeLogin.bloqueado(chave)) {
+        return reply.code(429).send({ erro: 'Muitas tentativas. Tente de novo em alguns minutos.' });
+      }
+      const usuario = await autenticar(db, req.body.email, req.body.senha);
+      if (!usuario) {
+        limiteDeLogin.falhou(chave);
+        return reply.code(401).send({ erro: 'E-mail ou senha incorretos.' });
+      }
+      limiteDeLogin.acertou(chave);
+      return { token: criarSessao(db, usuario.id), usuario };
+    },
+  );
+
+  app.get('/eu', async (req) => req.usuario);
+
+  app.post('/logout', async (req, reply) => {
+    const token = tokenDe(req.headers.authorization);
+    if (token) encerrarSessao(db, token);
+    return reply.code(204).send();
+  });
+
   // ---------- listas (contas fixas e cartões) ----------
-  app.get('/listas', async () => repo.listarListas());
+  app.get('/listas', async (req) => req.repo.listarListas());
 
   app.post<{ Body: { nome: string; tipo: 'fixas' | 'cartao' } }>(
     '/listas',
@@ -64,7 +166,7 @@ export function construirApp(db: DatabaseSync, opcoes: { origemFrontend?: string
         },
       },
     },
-    async (req, reply) => reply.code(201).send(repo.criarLista(req.body.nome.trim(), req.body.tipo)),
+    async (req, reply) => reply.code(201).send(req.repo.criarLista(req.body.nome.trim(), req.body.tipo)),
   );
 
   app.patch<{ Params: Params; Body: { nome: string } }>(
@@ -76,15 +178,15 @@ export function construirApp(db: DatabaseSync, opcoes: { origemFrontend?: string
       },
     },
     async (req, reply) =>
-      repo.renomearLista(req.params.id, req.body.nome.trim()) ? reply.code(204).send() : naoEncontrado(reply, 'Lista'),
+      req.repo.renomearLista(req.params.id, req.body.nome.trim()) ? reply.code(204).send() : naoEncontrado(reply, 'Lista'),
   );
 
   app.delete<{ Params: Params }>('/listas/:id', { schema: { params: id } }, async (req, reply) =>
-    repo.excluirLista(req.params.id) ? reply.code(204).send() : naoEncontrado(reply, 'Lista'),
+    req.repo.excluirLista(req.params.id) ? reply.code(204).send() : naoEncontrado(reply, 'Lista'),
   );
 
   // ---------- competências (meses) ----------
-  app.get('/competencias', async () => repo.listarCompetencias());
+  app.get('/competencias', async (req) => req.repo.listarCompetencias());
 
   app.post<{ Body: { mes: string } }>(
     '/competencias',
@@ -94,30 +196,30 @@ export function construirApp(db: DatabaseSync, opcoes: { origemFrontend?: string
       },
     },
     async (req, reply) => {
-      if (repo.buscarCompetenciaPorMes(req.body.mes)) {
+      if (req.repo.buscarCompetenciaPorMes(req.body.mes)) {
         return reply.code(409).send({ erro: `O mês ${req.body.mes} já existe.` });
       }
-      return reply.code(201).send(repo.criarCompetencia(req.body.mes));
+      return reply.code(201).send(req.repo.criarCompetencia(req.body.mes));
     },
   );
 
   app.get<{ Params: Params }>('/competencias/:id', { schema: { params: id } }, async (req, reply) => {
-    const detalhe = repo.detalharCompetencia(req.params.id);
+    const detalhe = req.repo.detalharCompetencia(req.params.id);
     return detalhe ?? naoEncontrado(reply, 'Mês');
   });
 
   app.post<{ Params: Params }>('/competencias/:id/proxima', { schema: { params: id } }, async (req, reply) => {
-    const origem = repo.detalharCompetencia(req.params.id);
+    const origem = req.repo.detalharCompetencia(req.params.id);
     if (!origem) return naoEncontrado(reply, 'Mês');
     const mesSeguinte = proximoMes(origem.competencia.mes);
-    if (repo.buscarCompetenciaPorMes(mesSeguinte)) {
+    if (req.repo.buscarCompetenciaPorMes(mesSeguinte)) {
       return reply.code(409).send({ erro: `O mês ${mesSeguinte} já existe.` });
     }
-    return reply.code(201).send(repo.criarProximaCompetencia(origem));
+    return reply.code(201).send(req.repo.criarProximaCompetencia(origem));
   });
 
   app.delete<{ Params: Params }>('/competencias/:id', { schema: { params: id } }, async (req, reply) =>
-    repo.excluirCompetencia(req.params.id) ? reply.code(204).send() : naoEncontrado(reply, 'Mês'),
+    req.repo.excluirCompetencia(req.params.id) ? reply.code(204).send() : naoEncontrado(reply, 'Mês'),
   );
 
   // ---------- faturas ----------
@@ -135,7 +237,7 @@ export function construirApp(db: DatabaseSync, opcoes: { origemFrontend?: string
       },
     },
     async (req, reply) =>
-      repo.marcarFatura(req.params.id, req.body.paga) ? reply.code(204).send() : naoEncontrado(reply, 'Fatura'),
+      req.repo.marcarFatura(req.params.id, req.body.paga) ? reply.code(204).send() : naoEncontrado(reply, 'Fatura'),
   );
 
   // ---------- lançamentos ----------
@@ -162,12 +264,12 @@ export function construirApp(db: DatabaseSync, opcoes: { origemFrontend?: string
       },
     },
     async (req, reply) => {
-      if (!repo.existeFatura(req.params.id)) return naoEncontrado(reply, 'Fatura');
+      if (!req.repo.existeFatura(req.params.id)) return naoEncontrado(reply, 'Fatura');
       const b = req.body;
       const parcelaAtual = b.parcelaAtual ?? null;
       const totalParcelas = b.totalParcelas ?? null;
       if (!parcelasValidas(parcelaAtual, totalParcelas)) return reply.code(400).send({ erro: ERRO_PARCELAS });
-      const criado = repo.criarLancamento(req.params.id, {
+      const criado = req.repo.criarLancamento(req.params.id, {
         descricao: b.descricao.trim(),
         valorCentavos: b.valorCentavos,
         parcelaAtual,
@@ -188,19 +290,19 @@ export function construirApp(db: DatabaseSync, opcoes: { origemFrontend?: string
       },
     },
     async (req, reply) => {
-      const atual = repo.buscarLancamento(req.params.id);
+      const atual = req.repo.buscarLancamento(req.params.id);
       if (!atual) return naoEncontrado(reply, 'Lançamento');
       const b = req.body;
       const parcelaAtual = b.parcelaAtual === undefined ? atual.parcelaAtual : b.parcelaAtual;
       const totalParcelas = b.totalParcelas === undefined ? atual.totalParcelas : b.totalParcelas;
       if (!parcelasValidas(parcelaAtual, totalParcelas)) return reply.code(400).send({ erro: ERRO_PARCELAS });
-      repo.atualizarLancamento(req.params.id, { ...b, descricao: b.descricao?.trim() });
+      req.repo.atualizarLancamento(req.params.id, { ...b, descricao: b.descricao?.trim() });
       return reply.code(204).send();
     },
   );
 
   app.delete<{ Params: Params }>('/lancamentos/:id', { schema: { params: id } }, async (req, reply) =>
-    repo.excluirLancamento(req.params.id) ? reply.code(204).send() : naoEncontrado(reply, 'Lançamento'),
+    req.repo.excluirLancamento(req.params.id) ? reply.code(204).send() : naoEncontrado(reply, 'Lançamento'),
   );
 
   // ---------- receitas ----------
@@ -220,9 +322,9 @@ export function construirApp(db: DatabaseSync, opcoes: { origemFrontend?: string
       },
     },
     async (req, reply) => {
-      if (!repo.detalharCompetencia(req.params.id)) return naoEncontrado(reply, 'Mês');
+      if (!req.repo.detalharCompetencia(req.params.id)) return naoEncontrado(reply, 'Mês');
       const b = req.body;
-      const criada = repo.criarReceita(req.params.id, {
+      const criada = req.repo.criarReceita(req.params.id, {
         descricao: b.descricao.trim(),
         valorCentavos: b.valorCentavos,
         recorrente: b.recorrente ?? false,
@@ -238,13 +340,13 @@ export function construirApp(db: DatabaseSync, opcoes: { origemFrontend?: string
       schema: { params: id, body: { type: 'object', additionalProperties: false, properties: camposReceita } },
     },
     async (req, reply) =>
-      repo.atualizarReceita(req.params.id, { ...req.body, descricao: req.body.descricao?.trim() })
+      req.repo.atualizarReceita(req.params.id, { ...req.body, descricao: req.body.descricao?.trim() })
         ? reply.code(204).send()
         : naoEncontrado(reply, 'Receita'),
   );
 
   app.delete<{ Params: Params }>('/receitas/:id', { schema: { params: id } }, async (req, reply) =>
-    repo.excluirReceita(req.params.id) ? reply.code(204).send() : naoEncontrado(reply, 'Receita'),
+    req.repo.excluirReceita(req.params.id) ? reply.code(204).send() : naoEncontrado(reply, 'Receita'),
   );
 
   // Erros de validação do schema viram 400 com mensagem em português simples.

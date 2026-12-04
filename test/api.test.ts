@@ -2,13 +2,25 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { abrirBanco } from '../src/db.ts';
 import { construirApp } from '../src/app.ts';
+import type { InjectOptions } from 'fastify';
 
-function novoApp() {
-  return construirApp(abrirBanco(':memory:'));
+/** Cria um app, cadastra um usuário e devolve um cliente que já manda o token dele. */
+async function novoApp() {
+  const app = construirApp(abrirBanco(':memory:'), { permitirCadastro: true });
+  const r = await app.inject({
+    method: 'POST',
+    url: '/cadastro',
+    payload: { nome: 'Ana', email: 'ana@exemplo.com', senha: 'senha-da-ana' },
+  });
+  const token = JSON.parse(r.body).token as string;
+  return {
+    inject: (o: InjectOptions) => app.inject({ ...o, headers: { ...o.headers, authorization: `Bearer ${token}` } }),
+    close: () => app.close(),
+  };
 }
 
 test('fluxo completo: listas, mês, lançamentos, receitas, resumo e virada', async () => {
-  const app = novoApp();
+  const app = await novoApp();
   const json = async (method: 'GET' | 'POST' | 'PATCH' | 'DELETE', url: string, payload?: object) => {
     const r = await app.inject({ method, url, payload });
     return { status: r.statusCode, body: r.body ? JSON.parse(r.body) : undefined };
@@ -90,7 +102,7 @@ test('fluxo completo: listas, mês, lançamentos, receitas, resumo e virada', as
 });
 
 test('validação de parcelas e dados', async () => {
-  const app = novoApp();
+  const app = await novoApp();
   const mes = JSON.parse((await app.inject({ method: 'POST', url: '/competencias', payload: { mes: '2026-03' } })).body);
   const detalhe = JSON.parse((await app.inject({ method: 'GET', url: `/competencias/${mes.id}` })).body);
   const fatura = detalhe.faturas[0].id;

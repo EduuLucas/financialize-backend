@@ -112,7 +112,7 @@ A planilha não tem histórico. A virada de mês é feita à mão:
 | 4 | **Receitas têm o campo `recorrente`**: só elas são copiadas na virada, como "a receber". |
 | 5 | Os problemas da seção 5 foram corrigidos: saldo parcelado sempre calculado para todas as listas, totais de receita cobrem todas as receitas, status é booleano. |
 | — | Valores em **centavos inteiros**. Totais **calculados**, nunca armazenados. |
-| — | Categorias e login ficam para depois. |
+| — | Categorias ficam para depois. Contas de usuário já existem: cada uma com os próprios dados (ver README). |
 
 ---
 

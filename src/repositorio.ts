@@ -49,17 +49,31 @@ const paraReceita = (r: Linha): Receita => ({
   recebido: r.recebido === 1,
 });
 
-/** Monta o SET de um UPDATE só com os campos enviados. */
-function atualizar(db: DatabaseSync, tabela: string, id: number, campos: Record<string, SQLInputValue | undefined>): boolean {
-  const definidos = Object.entries(campos).filter(([, v]) => v !== undefined) as [string, SQLInputValue][];
-  if (definidos.length === 0) return existe(db, tabela, id);
-  const set = definidos.map(([c]) => `${c} = ?`).join(', ');
-  const r = db.prepare(`UPDATE ${tabela} SET ${set} WHERE id = ?`).run(...definidos.map(([, v]) => v), id);
-  return r.changes > 0;
+/** Condição SQL que limita uma tabela às linhas do usuário, com o valor do parâmetro. */
+interface Escopo {
+  sql: string;
+  param: number;
 }
 
-function existe(db: DatabaseSync, tabela: string, id: number): boolean {
-  return db.prepare(`SELECT 1 FROM ${tabela} WHERE id = ?`).get(id) !== undefined;
+function existe(db: DatabaseSync, tabela: string, id: number, escopo: Escopo): boolean {
+  return db.prepare(`SELECT 1 FROM ${tabela} WHERE id = ? AND ${escopo.sql}`).get(id, escopo.param) !== undefined;
+}
+
+/** Monta o SET de um UPDATE só com os campos enviados. */
+function atualizar(
+  db: DatabaseSync,
+  tabela: string,
+  id: number,
+  campos: Record<string, SQLInputValue | undefined>,
+  escopo: Escopo,
+): boolean {
+  const definidos = Object.entries(campos).filter(([, v]) => v !== undefined) as [string, SQLInputValue][];
+  if (definidos.length === 0) return existe(db, tabela, id, escopo);
+  const set = definidos.map(([c]) => `${c} = ?`).join(', ');
+  const r = db
+    .prepare(`UPDATE ${tabela} SET ${set} WHERE id = ? AND ${escopo.sql}`)
+    .run(...definidos.map(([, v]) => v), id, escopo.param);
+  return r.changes > 0;
 }
 
 const bool = (v: boolean | undefined) => (v === undefined ? undefined : v ? 1 : 0);
@@ -76,12 +90,24 @@ export function transacao<T>(db: DatabaseSync, fn: () => T): T {
   }
 }
 
-export function criarRepositorio(db: DatabaseSync) {
+/** Repositório de um usuário: só enxerga e altera listas, meses, faturas, lançamentos e receitas dele. */
+export function criarRepositorio(db: DatabaseSync, usuarioId: number) {
+  const dela: Escopo = { sql: 'usuario_id = ?', param: usuarioId }; // listas e competencias
+  const daFatura: Escopo = { sql: 'lista_id IN (SELECT id FROM listas WHERE usuario_id = ?)', param: usuarioId };
+  const doLancamento: Escopo = {
+    sql: 'fatura_id IN (SELECT f.id FROM faturas f JOIN listas l ON l.id = f.lista_id WHERE l.usuario_id = ?)',
+    param: usuarioId,
+  };
+  const daReceita: Escopo = {
+    sql: 'competencia_id IN (SELECT id FROM competencias WHERE usuario_id = ?)',
+    param: usuarioId,
+  };
+
   /** Toda lista tem uma fatura em cada mês; cria as que faltam (ex.: lista criada depois do mês). */
   function garantirFaturas(competenciaId: number) {
     db.prepare(
-      `INSERT OR IGNORE INTO faturas (lista_id, competencia_id) SELECT id, ? FROM listas`,
-    ).run(competenciaId);
+      `INSERT OR IGNORE INTO faturas (lista_id, competencia_id) SELECT id, ? FROM listas WHERE usuario_id = ?`,
+    ).run(competenciaId, usuarioId);
   }
 
   function inserirLancamento(faturaId: number, l: Omit<Lancamento, 'id' | 'faturaId'>): number {
@@ -106,43 +132,43 @@ export function criarRepositorio(db: DatabaseSync) {
   const repo = {
     // ---------- listas ----------
     listarListas(): Lista[] {
-      return db.prepare(`SELECT id, nome, tipo FROM listas ORDER BY tipo DESC, id`).all() as unknown as Lista[];
+      return db.prepare(`SELECT id, nome, tipo FROM listas WHERE usuario_id = ? ORDER BY tipo DESC, id`).all(usuarioId) as unknown as Lista[];
     },
     criarLista(nome: string, tipo: TipoLista): Lista {
-      const r = db.prepare(`INSERT INTO listas (nome, tipo) VALUES (?, ?)`).run(nome, tipo);
+      const r = db.prepare(`INSERT INTO listas (usuario_id, nome, tipo) VALUES (?, ?, ?)`).run(usuarioId, nome, tipo);
       return { id: Number(r.lastInsertRowid), nome, tipo };
     },
     renomearLista(id: number, nome: string): boolean {
-      return atualizar(db, 'listas', id, { nome });
+      return atualizar(db, 'listas', id, { nome }, dela);
     },
     excluirLista(id: number): boolean {
-      return db.prepare(`DELETE FROM listas WHERE id = ?`).run(id).changes > 0;
+      return db.prepare(`DELETE FROM listas WHERE id = ? AND usuario_id = ?`).run(id, usuarioId).changes > 0;
     },
 
     // ---------- competências (meses) ----------
     listarCompetencias(): Competencia[] {
-      return db.prepare(`SELECT id, mes FROM competencias ORDER BY mes`).all() as unknown as Competencia[];
+      return db.prepare(`SELECT id, mes FROM competencias WHERE usuario_id = ? ORDER BY mes`).all(usuarioId) as unknown as Competencia[];
     },
     buscarCompetenciaPorMes(mes: string): Competencia | undefined {
-      return db.prepare(`SELECT id, mes FROM competencias WHERE mes = ?`).get(mes) as Competencia | undefined;
+      return db.prepare(`SELECT id, mes FROM competencias WHERE mes = ? AND usuario_id = ?`).get(mes, usuarioId) as Competencia | undefined;
     },
     criarCompetencia(mes: string): Competencia {
       return transacao(db, () => {
-        const r = db.prepare(`INSERT INTO competencias (mes) VALUES (?)`).run(mes);
+        const r = db.prepare(`INSERT INTO competencias (usuario_id, mes) VALUES (?, ?)`).run(usuarioId, mes);
         const id = Number(r.lastInsertRowid);
         garantirFaturas(id);
         return { id, mes };
       });
     },
     excluirCompetencia(id: number): boolean {
-      return db.prepare(`DELETE FROM competencias WHERE id = ?`).run(id).changes > 0;
+      return db.prepare(`DELETE FROM competencias WHERE id = ? AND usuario_id = ?`).run(id, usuarioId).changes > 0;
     },
 
     /** Cria o mês seguinte a partir deste, aplicando a virada de mês. */
     criarProximaCompetencia(origem: CompetenciaDetalhada): Competencia {
       const mes = proximoMes(origem.competencia.mes);
       return transacao(db, () => {
-        const r = db.prepare(`INSERT INTO competencias (mes) VALUES (?)`).run(mes);
+        const r = db.prepare(`INSERT INTO competencias (usuario_id, mes) VALUES (?, ?)`).run(usuarioId, mes);
         const id = Number(r.lastInsertRowid);
         garantirFaturas(id);
         const faturaPorLista = new Map(
@@ -161,7 +187,7 @@ export function criarRepositorio(db: DatabaseSync) {
     },
 
     detalharCompetencia(id: number): CompetenciaDetalhada | undefined {
-      const competencia = db.prepare(`SELECT id, mes FROM competencias WHERE id = ?`).get(id) as
+      const competencia = db.prepare(`SELECT id, mes FROM competencias WHERE id = ? AND usuario_id = ?`).get(id, usuarioId) as
         | Competencia
         | undefined;
       if (!competencia) return undefined;
@@ -194,10 +220,10 @@ export function criarRepositorio(db: DatabaseSync) {
 
     // ---------- faturas ----------
     marcarFatura(id: number, paga: boolean): boolean {
-      return atualizar(db, 'faturas', id, { paga: bool(paga) });
+      return atualizar(db, 'faturas', id, { paga: bool(paga) }, daFatura);
     },
     existeFatura(id: number): boolean {
-      return existe(db, 'faturas', id);
+      return existe(db, 'faturas', id, daFatura);
     },
 
     // ---------- lançamentos ----------
@@ -206,7 +232,7 @@ export function criarRepositorio(db: DatabaseSync) {
       return { id, faturaId, ...l };
     },
     buscarLancamento(id: number): Lancamento | undefined {
-      const r = db.prepare(`SELECT * FROM lancamentos WHERE id = ?`).get(id) as Linha | undefined;
+      const r = db.prepare(`SELECT * FROM lancamentos WHERE id = ? AND ${doLancamento.sql}`).get(id, doLancamento.param) as Linha | undefined;
       return r && paraLancamento(r);
     },
     atualizarLancamento(id: number, l: Partial<Omit<Lancamento, 'id' | 'faturaId'>>): boolean {
@@ -217,10 +243,10 @@ export function criarRepositorio(db: DatabaseSync) {
         total_parcelas: l.totalParcelas,
         data: l.data,
         pago: bool(l.pago),
-      });
+      }, doLancamento);
     },
     excluirLancamento(id: number): boolean {
-      return db.prepare(`DELETE FROM lancamentos WHERE id = ?`).run(id).changes > 0;
+      return db.prepare(`DELETE FROM lancamentos WHERE id = ? AND ${doLancamento.sql}`).run(id, doLancamento.param).changes > 0;
     },
 
     // ---------- receitas ----------
@@ -234,10 +260,10 @@ export function criarRepositorio(db: DatabaseSync) {
         valor_centavos: r.valorCentavos,
         recorrente: bool(r.recorrente),
         recebido: bool(r.recebido),
-      });
+      }, daReceita);
     },
     excluirReceita(id: number): boolean {
-      return db.prepare(`DELETE FROM receitas WHERE id = ?`).run(id).changes > 0;
+      return db.prepare(`DELETE FROM receitas WHERE id = ? AND ${daReceita.sql}`).run(id, daReceita.param).changes > 0;
     },
   };
   return repo;
