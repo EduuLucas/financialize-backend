@@ -149,7 +149,7 @@ test('banco antigo (sem usuários) migra sem perder dados e o 1º usuário fica 
   const db = abrirBanco(caminho); // migra
   const contar = (t: string) => (db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get() as { n: number }).n;
   assert.deepEqual(['listas', 'competencias', 'faturas', 'lancamentos', 'receitas'].map(contar), [2, 1, 2, 2, 1]);
-  assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 1);
+  assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 2);
 
   const ana = await criarUsuario(db, { nome: 'Ana', email: 'ana@exemplo.com', senha: 'senha-da-ana' });
   const beto = await criarUsuario(db, { nome: 'Beto', email: 'beto@exemplo.com', senha: 'senha-do-beto' });

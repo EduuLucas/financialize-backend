@@ -2,6 +2,7 @@ import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 import type { DatabaseSync } from 'node:sqlite';
 import { transacao } from './repositorio.ts';
+import { semearCategorias } from './db.ts';
 
 const scryptAsync = promisify(scrypt) as (senha: string, sal: Buffer, tamanho: number) => Promise<Buffer>;
 
@@ -58,6 +59,7 @@ export async function criarUsuario(db: DatabaseSync, dados: { nome: string; emai
     }
     const temFixas = db.prepare("SELECT 1 FROM listas WHERE usuario_id = ? AND tipo = 'fixas'").get(id);
     if (!temFixas) db.prepare("INSERT INTO listas (usuario_id, nome, tipo) VALUES (?, 'Contas fixas', 'fixas')").run(id);
+    semearCategorias(db, id);
     return { id, nome, email };
   });
 }

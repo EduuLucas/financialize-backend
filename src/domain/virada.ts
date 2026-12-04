@@ -20,6 +20,7 @@ export function lancamentosDoProximoMes(lancamentos: Lancamento[]): NovoLancamen
       totalParcelas: l.totalParcelas,
       data: l.data,
       pago: false,
+      categoriaId: l.categoriaId,
     }));
 }
 

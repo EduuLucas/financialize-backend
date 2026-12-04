@@ -13,6 +13,7 @@ export interface Lancamento {
   totalParcelas: number | null;
   data: string | null;
   pago: boolean;
+  categoriaId: number | null;
 }
 
 export interface Receita {

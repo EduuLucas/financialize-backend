@@ -30,6 +30,7 @@ const camposLancamento = {
   totalParcelas: parcela,
   data,
   pago: { type: 'boolean' },
+  categoriaId: { type: ['integer', 'null'], minimum: 1 },
 } as const;
 
 const camposReceita = {
@@ -185,6 +186,45 @@ export function construirApp(
     req.repo.excluirLista(req.params.id) ? reply.code(204).send() : naoEncontrado(reply, 'Lista'),
   );
 
+  // ---------- categorias ----------
+  app.get('/categorias', async (req) => req.repo.listarCategorias());
+
+  app.post<{ Body: { nome: string } }>(
+    '/categorias',
+    { schema: { body: { type: 'object', required: ['nome'], additionalProperties: false, properties: { nome: texto } } } },
+    async (req, reply) => {
+      const nome = req.body.nome.trim();
+      if (!nome) return reply.code(400).send({ erro: 'Informe o nome da categoria.' });
+      const existente = req.repo.buscarCategoriaPorNome(nome);
+      if (existente) return reply.code(409).send({ erro: `A categoria "${existente.nome}" já existe.` });
+      return reply.code(201).send(req.repo.criarCategoria(nome));
+    },
+  );
+
+  app.patch<{ Params: Params; Body: { nome: string } }>(
+    '/categorias/:id',
+    {
+      schema: {
+        params: id,
+        body: { type: 'object', required: ['nome'], additionalProperties: false, properties: { nome: texto } },
+      },
+    },
+    async (req, reply) => {
+      const nome = req.body.nome.trim();
+      if (!nome) return reply.code(400).send({ erro: 'Informe o nome da categoria.' });
+      const igual = req.repo.buscarCategoriaPorNome(nome);
+      if (igual && igual.id !== req.params.id) return reply.code(409).send({ erro: `A categoria "${igual.nome}" já existe.` });
+      return req.repo.renomearCategoria(req.params.id, nome) ? reply.code(204).send() : naoEncontrado(reply, 'Categoria');
+    },
+  );
+
+  app.delete<{ Params: Params }>('/categorias/:id', { schema: { params: id } }, async (req, reply) =>
+    req.repo.excluirCategoria(req.params.id) ? reply.code(204).send() : naoEncontrado(reply, 'Categoria'),
+  );
+
+  // Gastos, receitas e gastos por categoria de todos os meses: alimenta os gráficos.
+  app.get('/relatorio', async (req) => req.repo.relatorio());
+
   // ---------- competências (meses) ----------
   app.get('/competencias', async (req) => req.repo.listarCompetencias());
 
@@ -248,6 +288,7 @@ export function construirApp(
     totalParcelas?: number | null;
     data?: string | null;
     pago?: boolean;
+    categoriaId?: number | null;
   };
 
   app.post<{ Params: Params; Body: CorpoLancamento }>(
@@ -269,6 +310,7 @@ export function construirApp(
       const parcelaAtual = b.parcelaAtual ?? null;
       const totalParcelas = b.totalParcelas ?? null;
       if (!parcelasValidas(parcelaAtual, totalParcelas)) return reply.code(400).send({ erro: ERRO_PARCELAS });
+      if (b.categoriaId && !req.repo.existeCategoria(b.categoriaId)) return naoEncontrado(reply, 'Categoria');
       const criado = req.repo.criarLancamento(req.params.id, {
         descricao: b.descricao.trim(),
         valorCentavos: b.valorCentavos,
@@ -276,6 +318,7 @@ export function construirApp(
         totalParcelas,
         data: b.data ?? null,
         pago: b.pago ?? false,
+        categoriaId: b.categoriaId ?? null,
       });
       return reply.code(201).send(criado);
     },
@@ -296,6 +339,7 @@ export function construirApp(
       const parcelaAtual = b.parcelaAtual === undefined ? atual.parcelaAtual : b.parcelaAtual;
       const totalParcelas = b.totalParcelas === undefined ? atual.totalParcelas : b.totalParcelas;
       if (!parcelasValidas(parcelaAtual, totalParcelas)) return reply.code(400).send({ erro: ERRO_PARCELAS });
+      if (b.categoriaId && !req.repo.existeCategoria(b.categoriaId)) return naoEncontrado(reply, 'Categoria');
       req.repo.atualizarLancamento(req.params.id, { ...b, descricao: b.descricao?.trim() });
       return reply.code(204).send();
     },

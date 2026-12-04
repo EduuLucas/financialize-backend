@@ -71,13 +71,50 @@ CREATE TABLE receitas (
 );
 `;
 
+// Versão 2: categorias de gasto (por usuário). Apagar uma categoria deixa os lançamentos sem categoria.
+const CATEGORIAS = `
+CREATE TABLE categorias (
+  id INTEGER PRIMARY KEY,
+  usuario_id INTEGER NOT NULL REFERENCES usuarios(id) ON DELETE CASCADE,
+  nome TEXT NOT NULL,
+  cor INTEGER NOT NULL,
+  UNIQUE (usuario_id, nome)
+);
+ALTER TABLE lancamentos ADD COLUMN categoria_id INTEGER REFERENCES categorias(id) ON DELETE SET NULL;
+`;
+
+/** Categorias que todo usuário recebe ao começar; a cor é o número da posição na paleta do gráfico. */
+export const CATEGORIAS_INICIAIS = ['Moradia', 'Mercado', 'Alimentação', 'Transporte', 'Saúde', 'Lazer', 'Assinaturas', 'Educação'];
+
+export function semearCategorias(db: DatabaseSync, usuarioId: number) {
+  const inserir = db.prepare('INSERT OR IGNORE INTO categorias (usuario_id, nome, cor) VALUES (?, ?, ?)');
+  CATEGORIAS_INICIAIS.forEach((nome, cor) => inserir.run(usuarioId, nome, cor));
+}
+
 function versaoDoEsquema(db: DatabaseSync): number {
   return Number((db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
 }
 
 /** Leva o banco até a versão atual, sem perder dados (banco novo, ou antigo de antes dos usuários). */
 function migrar(db: DatabaseSync) {
-  if (versaoDoEsquema(db) >= 1) return;
+  if (versaoDoEsquema(db) < 1) migrarParaV1(db);
+  if (versaoDoEsquema(db) < 2) migrarParaV2(db);
+}
+
+function migrarParaV2(db: DatabaseSync) {
+  db.exec('BEGIN');
+  try {
+    db.exec(CATEGORIAS);
+    for (const u of db.prepare('SELECT id FROM usuarios').all() as { id: number }[]) semearCategorias(db, u.id);
+    db.exec('PRAGMA user_version = 2');
+    db.exec('COMMIT');
+  } catch (erro) {
+    db.exec('ROLLBACK');
+    throw erro;
+  }
+}
+
+function migrarParaV1(db: DatabaseSync) {
   const antigo = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'listas'").get() !== undefined;
 
   // Trocar a restrição UNIQUE de competencias exige recriar a tabela, e isso só é seguro com as chaves

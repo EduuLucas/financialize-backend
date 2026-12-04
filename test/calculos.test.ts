@@ -20,6 +20,7 @@ function lanc(valorCentavos: number, parcelas: [number, number] | null, pago = f
     parcelaAtual: parcelas ? parcelas[0] : null,
     totalParcelas: parcelas ? parcelas[1] : null,
     data: null,
+    categoriaId: null,
     pago,
   };
 }

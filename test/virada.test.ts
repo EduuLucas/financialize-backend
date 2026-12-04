@@ -3,19 +3,19 @@ import assert from 'node:assert/strict';
 import { lancamentosDoProximoMes, proximoMes, receitasDoProximoMes } from '../src/domain/virada.ts';
 import type { Lancamento, Receita } from '../src/domain/calculos.ts';
 
-const base = { faturaId: 1, data: '2026-01-10' };
+const base = { faturaId: 1, data: '2026-01-10', categoriaId: null as number | null };
 
 test('virada: recorrente fica, parcelado avança, o que termina sai, tudo volta a pendente', () => {
   const lancamentos: Lancamento[] = [
     { ...base, id: 1, descricao: 'assinatura', valorCentavos: 2990, parcelaAtual: null, totalParcelas: null, pago: true },
     { ...base, id: 2, descricao: 'à vista', valorCentavos: 5000, parcelaAtual: 1, totalParcelas: 1, pago: false },
-    { ...base, id: 3, descricao: 'parcelado', valorCentavos: 10000, parcelaAtual: 2, totalParcelas: 6, pago: true },
+    { ...base, categoriaId: 7, id: 3, descricao: 'parcelado', valorCentavos: 10000, parcelaAtual: 2, totalParcelas: 6, pago: true },
     { ...base, id: 4, descricao: 'última', valorCentavos: 7000, parcelaAtual: 3, totalParcelas: 3, pago: false },
   ];
 
   assert.deepEqual(lancamentosDoProximoMes(lancamentos), [
-    { descricao: 'assinatura', valorCentavos: 2990, parcelaAtual: null, totalParcelas: null, data: '2026-01-10', pago: false },
-    { descricao: 'parcelado', valorCentavos: 10000, parcelaAtual: 3, totalParcelas: 6, data: '2026-01-10', pago: false },
+    { descricao: 'assinatura', valorCentavos: 2990, parcelaAtual: null, totalParcelas: null, data: '2026-01-10', pago: false, categoriaId: null },
+    { descricao: 'parcelado', valorCentavos: 10000, parcelaAtual: 3, totalParcelas: 6, data: '2026-01-10', pago: false, categoriaId: 7 },
   ]);
 });
 

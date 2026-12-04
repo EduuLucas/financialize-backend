@@ -11,6 +11,26 @@ export interface Lista {
   tipo: TipoLista;
 }
 
+export interface Categoria {
+  id: number;
+  nome: string;
+  /** Posição na paleta do gráfico (0 a 7); 8 = sem cor própria. */
+  cor: number;
+}
+
+export const SEM_COR = 8;
+
+/** Gastos e receitas de um mês, para os gráficos. */
+export interface MesNoRelatorio {
+  mes: string;
+  competenciaId: number;
+  /** Tudo que foi lançado no mês, pago ou não. */
+  gastos: number;
+  receitas: number;
+  /** Gasto por categoria; categoriaId null = sem categoria. Só as que têm gasto. */
+  porCategoria: { categoriaId: number | null; total: number }[];
+}
+
 export interface Competencia {
   id: number;
   mes: string;
@@ -38,6 +58,7 @@ const paraLancamento = (r: Linha): Lancamento => ({
   totalParcelas: r.total_parcelas === null ? null : Number(r.total_parcelas),
   data: r.data === null ? null : String(r.data),
   pago: r.pago === 1,
+  categoriaId: r.categoria_id === null ? null : Number(r.categoria_id),
 });
 
 const paraReceita = (r: Linha): Receita => ({
@@ -113,10 +134,10 @@ export function criarRepositorio(db: DatabaseSync, usuarioId: number) {
   function inserirLancamento(faturaId: number, l: Omit<Lancamento, 'id' | 'faturaId'>): number {
     const r = db
       .prepare(
-        `INSERT INTO lancamentos (fatura_id, descricao, valor_centavos, parcela_atual, total_parcelas, data, pago)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO lancamentos (fatura_id, descricao, valor_centavos, parcela_atual, total_parcelas, data, pago, categoria_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(faturaId, l.descricao, l.valorCentavos, l.parcelaAtual, l.totalParcelas, l.data, l.pago ? 1 : 0);
+      .run(faturaId, l.descricao, l.valorCentavos, l.parcelaAtual, l.totalParcelas, l.data, l.pago ? 1 : 0, l.categoriaId);
     return Number(r.lastInsertRowid);
   }
 
@@ -143,6 +164,61 @@ export function criarRepositorio(db: DatabaseSync, usuarioId: number) {
     },
     excluirLista(id: number): boolean {
       return db.prepare(`DELETE FROM listas WHERE id = ? AND usuario_id = ?`).run(id, usuarioId).changes > 0;
+    },
+
+    // ---------- categorias ----------
+    listarCategorias(): Categoria[] {
+      return db.prepare(`SELECT id, nome, cor FROM categorias WHERE usuario_id = ? ORDER BY id`).all(usuarioId) as unknown as Categoria[];
+    },
+    existeCategoria(id: number): boolean {
+      return existe(db, 'categorias', id, dela);
+    },
+    /** Quem já tem nome igual (sem diferenciar maiúsculas) devolve a existente em vez de duplicar. */
+    buscarCategoriaPorNome(nome: string): Categoria | undefined {
+      return db.prepare(`SELECT id, nome, cor FROM categorias WHERE usuario_id = ? AND nome = ? COLLATE NOCASE`).get(usuarioId, nome) as
+        | Categoria
+        | undefined;
+    },
+    /** A cor é a primeira posição livre da paleta; acabando as oito, a categoria fica sem cor própria. */
+    criarCategoria(nome: string): Categoria {
+      const usadas = new Set(repo.listarCategorias().map((c) => c.cor));
+      const cor = [0, 1, 2, 3, 4, 5, 6, 7].find((c) => !usadas.has(c)) ?? SEM_COR;
+      const r = db.prepare(`INSERT INTO categorias (usuario_id, nome, cor) VALUES (?, ?, ?)`).run(usuarioId, nome, cor);
+      return { id: Number(r.lastInsertRowid), nome, cor };
+    },
+    renomearCategoria(id: number, nome: string): boolean {
+      return atualizar(db, 'categorias', id, { nome }, dela);
+    },
+    excluirCategoria(id: number): boolean {
+      return db.prepare(`DELETE FROM categorias WHERE id = ? AND usuario_id = ?`).run(id, usuarioId).changes > 0;
+    },
+
+    /** Um item por mês (do mais antigo ao mais recente): gastos, receitas e gastos por categoria. */
+    relatorio(): MesNoRelatorio[] {
+      const meses = new Map<number, MesNoRelatorio>(
+        repo.listarCompetencias().map((c) => [c.id, { mes: c.mes, competenciaId: c.id, gastos: 0, receitas: 0, porCategoria: [] }]),
+      );
+      const gastos = db
+        .prepare(
+          `SELECT f.competencia_id AS comp, l.categoria_id AS cat, SUM(l.valor_centavos) AS total
+           FROM lancamentos l JOIN faturas f ON f.id = l.fatura_id
+           WHERE f.competencia_id IN (SELECT id FROM competencias WHERE usuario_id = ?)
+           GROUP BY f.competencia_id, l.categoria_id ORDER BY total DESC`,
+        )
+        .all(usuarioId) as Linha[];
+      for (const g of gastos) {
+        const m = meses.get(Number(g.comp))!;
+        m.gastos += Number(g.total);
+        m.porCategoria.push({ categoriaId: g.cat === null ? null : Number(g.cat), total: Number(g.total) });
+      }
+      const receitas = db
+        .prepare(
+          `SELECT competencia_id AS comp, SUM(valor_centavos) AS total FROM receitas
+           WHERE competencia_id IN (SELECT id FROM competencias WHERE usuario_id = ?) GROUP BY competencia_id`,
+        )
+        .all(usuarioId) as Linha[];
+      for (const r of receitas) meses.get(Number(r.comp))!.receitas = Number(r.total);
+      return [...meses.values()];
     },
 
     // ---------- competências (meses) ----------
@@ -243,6 +319,7 @@ export function criarRepositorio(db: DatabaseSync, usuarioId: number) {
         total_parcelas: l.totalParcelas,
         data: l.data,
         pago: bool(l.pago),
+        categoria_id: l.categoriaId,
       }, doLancamento);
     },
     excluirLancamento(id: number): boolean {
