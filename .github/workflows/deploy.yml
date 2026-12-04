@@ -60,7 +60,7 @@ jobs:
       - name: Enviar o docker-compose e atualizar o backend
         run: |
           SSH="ssh -i ~/.ssh/deploy_key ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}"
-          $SSH "mkdir -p /opt/financialize/data"
+          $SSH "mkdir -p /opt/financialize/data && chown 1000:1000 /opt/financialize/data"
           scp -i ~/.ssh/deploy_key deploy/docker-compose.yml \
             ${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}:/opt/financialize/docker-compose.yml
           # login temporário no ghcr com o token deste job (não fica nenhum token salvo de forma permanente)
