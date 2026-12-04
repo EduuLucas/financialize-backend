@@ -1,0 +1,24 @@
+# Fica na VPS em /opt/financialize/docker-compose.yml
+services:
+  api:
+    image: ghcr.io/eduulucas/financialize-backend:latest
+    container_name: financialize-api
+    restart: unless-stopped
+    environment:
+      FRONTEND_ORIGIN: https://financialize.dudxs.dev
+    volumes:
+      - ./data:/data        # o financialize.db fica aqui, fora do contêiner
+    networks: [web]
+
+  web:
+    image: ghcr.io/eduulucas/financialize-frontend:latest
+    container_name: financialize-web
+    restart: unless-stopped
+    environment:
+      PUBLIC_API_URL: https://financialize-api.dudxs.dev
+      ORIGIN: https://financialize.dudxs.dev
+    networks: [web]
+
+networks:
+  web:
+    external: true

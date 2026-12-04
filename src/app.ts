@@ -1,0 +1,258 @@
+import Fastify from 'fastify';
+import cors from '@fastify/cors';
+import type { DatabaseSync } from 'node:sqlite';
+import { criarRepositorio } from './repositorio.ts';
+import { proximoMes } from './domain/virada.ts';
+
+const id = { type: 'object', required: ['id'], properties: { id: { type: 'integer', minimum: 1 } } } as const;
+const texto = { type: 'string', minLength: 1, maxLength: 200 } as const;
+const centavos = { type: 'integer' } as const;
+const parcela = { type: ['integer', 'null'], minimum: 1 } as const;
+const data = { type: ['string', 'null'], format: 'date' } as const;
+const mes = { type: 'string', pattern: '^[0-9]{4}-(0[1-9]|1[0-2])$' } as const;
+
+const camposLancamento = {
+  descricao: texto,
+  valorCentavos: centavos,
+  parcelaAtual: parcela,
+  totalParcelas: parcela,
+  data,
+  pago: { type: 'boolean' },
+} as const;
+
+const camposReceita = {
+  descricao: texto,
+  valorCentavos: centavos,
+  recorrente: { type: 'boolean' },
+  recebido: { type: 'boolean' },
+} as const;
+
+type Params = { id: number };
+
+/** Recorrente: as duas nulas. Parcelado: 1 <= atual <= total. */
+function parcelasValidas(atual: number | null, total: number | null): boolean {
+  if (atual === null || total === null) return atual === null && total === null;
+  return atual >= 1 && atual <= total;
+}
+
+const ERRO_PARCELAS = 'Informe parcela atual e total juntos (1 ≤ atual ≤ total), ou nenhum dos dois para gasto recorrente.';
+
+export function construirApp(db: DatabaseSync, opcoes: { origemFrontend?: string | string[] } = {}) {
+  const app = Fastify({ logger: false });
+  const repo = criarRepositorio(db);
+
+  app.register(cors, {
+    origin: opcoes.origemFrontend ?? ['http://localhost:5173', 'http://127.0.0.1:5173'],
+    methods: ['GET', 'POST', 'PATCH', 'DELETE'],
+  });
+
+  const naoEncontrado = (reply: { code: (c: number) => { send: (b: unknown) => unknown } }, oque: string) =>
+    reply.code(404).send({ erro: `${oque} não encontrado(a).` });
+
+  // ---------- listas (contas fixas e cartões) ----------
+  app.get('/listas', async () => repo.listarListas());
+
+  app.post<{ Body: { nome: string; tipo: 'fixas' | 'cartao' } }>(
+    '/listas',
+    {
+      schema: {
+        body: {
+          type: 'object',
+          required: ['nome'],
+          additionalProperties: false,
+          properties: { nome: texto, tipo: { type: 'string', enum: ['fixas', 'cartao'], default: 'cartao' } },
+        },
+      },
+    },
+    async (req, reply) => reply.code(201).send(repo.criarLista(req.body.nome.trim(), req.body.tipo)),
+  );
+
+  app.patch<{ Params: Params; Body: { nome: string } }>(
+    '/listas/:id',
+    {
+      schema: {
+        params: id,
+        body: { type: 'object', required: ['nome'], additionalProperties: false, properties: { nome: texto } },
+      },
+    },
+    async (req, reply) =>
+      repo.renomearLista(req.params.id, req.body.nome.trim()) ? reply.code(204).send() : naoEncontrado(reply, 'Lista'),
+  );
+
+  app.delete<{ Params: Params }>('/listas/:id', { schema: { params: id } }, async (req, reply) =>
+    repo.excluirLista(req.params.id) ? reply.code(204).send() : naoEncontrado(reply, 'Lista'),
+  );
+
+  // ---------- competências (meses) ----------
+  app.get('/competencias', async () => repo.listarCompetencias());
+
+  app.post<{ Body: { mes: string } }>(
+    '/competencias',
+    {
+      schema: {
+        body: { type: 'object', required: ['mes'], additionalProperties: false, properties: { mes } },
+      },
+    },
+    async (req, reply) => {
+      if (repo.buscarCompetenciaPorMes(req.body.mes)) {
+        return reply.code(409).send({ erro: `O mês ${req.body.mes} já existe.` });
+      }
+      return reply.code(201).send(repo.criarCompetencia(req.body.mes));
+    },
+  );
+
+  app.get<{ Params: Params }>('/competencias/:id', { schema: { params: id } }, async (req, reply) => {
+    const detalhe = repo.detalharCompetencia(req.params.id);
+    return detalhe ?? naoEncontrado(reply, 'Mês');
+  });
+
+  app.post<{ Params: Params }>('/competencias/:id/proxima', { schema: { params: id } }, async (req, reply) => {
+    const origem = repo.detalharCompetencia(req.params.id);
+    if (!origem) return naoEncontrado(reply, 'Mês');
+    const mesSeguinte = proximoMes(origem.competencia.mes);
+    if (repo.buscarCompetenciaPorMes(mesSeguinte)) {
+      return reply.code(409).send({ erro: `O mês ${mesSeguinte} já existe.` });
+    }
+    return reply.code(201).send(repo.criarProximaCompetencia(origem));
+  });
+
+  app.delete<{ Params: Params }>('/competencias/:id', { schema: { params: id } }, async (req, reply) =>
+    repo.excluirCompetencia(req.params.id) ? reply.code(204).send() : naoEncontrado(reply, 'Mês'),
+  );
+
+  // ---------- faturas ----------
+  app.patch<{ Params: Params; Body: { paga: boolean } }>(
+    '/faturas/:id',
+    {
+      schema: {
+        params: id,
+        body: {
+          type: 'object',
+          required: ['paga'],
+          additionalProperties: false,
+          properties: { paga: { type: 'boolean' } },
+        },
+      },
+    },
+    async (req, reply) =>
+      repo.marcarFatura(req.params.id, req.body.paga) ? reply.code(204).send() : naoEncontrado(reply, 'Fatura'),
+  );
+
+  // ---------- lançamentos ----------
+  type CorpoLancamento = {
+    descricao: string;
+    valorCentavos: number;
+    parcelaAtual?: number | null;
+    totalParcelas?: number | null;
+    data?: string | null;
+    pago?: boolean;
+  };
+
+  app.post<{ Params: Params; Body: CorpoLancamento }>(
+    '/faturas/:id/lancamentos',
+    {
+      schema: {
+        params: id,
+        body: {
+          type: 'object',
+          required: ['descricao', 'valorCentavos'],
+          additionalProperties: false,
+          properties: camposLancamento,
+        },
+      },
+    },
+    async (req, reply) => {
+      if (!repo.existeFatura(req.params.id)) return naoEncontrado(reply, 'Fatura');
+      const b = req.body;
+      const parcelaAtual = b.parcelaAtual ?? null;
+      const totalParcelas = b.totalParcelas ?? null;
+      if (!parcelasValidas(parcelaAtual, totalParcelas)) return reply.code(400).send({ erro: ERRO_PARCELAS });
+      const criado = repo.criarLancamento(req.params.id, {
+        descricao: b.descricao.trim(),
+        valorCentavos: b.valorCentavos,
+        parcelaAtual,
+        totalParcelas,
+        data: b.data ?? null,
+        pago: b.pago ?? false,
+      });
+      return reply.code(201).send(criado);
+    },
+  );
+
+  app.patch<{ Params: Params; Body: Partial<CorpoLancamento> }>(
+    '/lancamentos/:id',
+    {
+      schema: {
+        params: id,
+        body: { type: 'object', additionalProperties: false, properties: camposLancamento },
+      },
+    },
+    async (req, reply) => {
+      const atual = repo.buscarLancamento(req.params.id);
+      if (!atual) return naoEncontrado(reply, 'Lançamento');
+      const b = req.body;
+      const parcelaAtual = b.parcelaAtual === undefined ? atual.parcelaAtual : b.parcelaAtual;
+      const totalParcelas = b.totalParcelas === undefined ? atual.totalParcelas : b.totalParcelas;
+      if (!parcelasValidas(parcelaAtual, totalParcelas)) return reply.code(400).send({ erro: ERRO_PARCELAS });
+      repo.atualizarLancamento(req.params.id, { ...b, descricao: b.descricao?.trim() });
+      return reply.code(204).send();
+    },
+  );
+
+  app.delete<{ Params: Params }>('/lancamentos/:id', { schema: { params: id } }, async (req, reply) =>
+    repo.excluirLancamento(req.params.id) ? reply.code(204).send() : naoEncontrado(reply, 'Lançamento'),
+  );
+
+  // ---------- receitas ----------
+  type CorpoReceita = { descricao: string; valorCentavos: number; recorrente?: boolean; recebido?: boolean };
+
+  app.post<{ Params: Params; Body: CorpoReceita }>(
+    '/competencias/:id/receitas',
+    {
+      schema: {
+        params: id,
+        body: {
+          type: 'object',
+          required: ['descricao', 'valorCentavos'],
+          additionalProperties: false,
+          properties: camposReceita,
+        },
+      },
+    },
+    async (req, reply) => {
+      if (!repo.detalharCompetencia(req.params.id)) return naoEncontrado(reply, 'Mês');
+      const b = req.body;
+      const criada = repo.criarReceita(req.params.id, {
+        descricao: b.descricao.trim(),
+        valorCentavos: b.valorCentavos,
+        recorrente: b.recorrente ?? false,
+        recebido: b.recebido ?? false,
+      });
+      return reply.code(201).send(criada);
+    },
+  );
+
+  app.patch<{ Params: Params; Body: Partial<CorpoReceita> }>(
+    '/receitas/:id',
+    {
+      schema: { params: id, body: { type: 'object', additionalProperties: false, properties: camposReceita } },
+    },
+    async (req, reply) =>
+      repo.atualizarReceita(req.params.id, { ...req.body, descricao: req.body.descricao?.trim() })
+        ? reply.code(204).send()
+        : naoEncontrado(reply, 'Receita'),
+  );
+
+  app.delete<{ Params: Params }>('/receitas/:id', { schema: { params: id } }, async (req, reply) =>
+    repo.excluirReceita(req.params.id) ? reply.code(204).send() : naoEncontrado(reply, 'Receita'),
+  );
+
+  // Erros de validação do schema viram 400 com mensagem em português simples.
+  app.setErrorHandler((erro: { validation?: unknown; statusCode?: number; message: string }, _req, reply) => {
+    if (erro.validation) return reply.code(400).send({ erro: `Dados inválidos: ${erro.message}` });
+    const status = erro.statusCode && erro.statusCode >= 400 ? erro.statusCode : 500;
+    return reply.code(status).send({ erro: status === 500 ? 'Erro interno.' : erro.message });
+  });
+
+  return app;
+}

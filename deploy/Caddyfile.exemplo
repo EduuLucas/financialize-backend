@@ -1,0 +1,8 @@
+# Blocos a acrescentar no /opt/proxy/Caddyfile
+financialize.dudxs.dev {
+    reverse_proxy financialize-web:3000
+}
+
+financialize-api.dudxs.dev {
+    reverse_proxy financialize-api:3000
+}
